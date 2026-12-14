@@ -27,7 +27,7 @@
 
 #include "gc/g1/g1ParScanThreadState.hpp"
 
-#include "gc/g1/g1CardTable.hpp"
+#include "gc/g1/g1CardTable.inline.hpp"
 #include "gc/g1/g1CollectedHeap.inline.hpp"
 #include "gc/g1/g1OopStarChunkedList.inline.hpp"
 #include "gc/g1/g1RemSet.hpp"
@@ -102,6 +102,13 @@ G1OopStarChunkedList* G1ParScanThreadState::oops_into_optional_region(const G1He
 
 template <class T> bool G1ParScanThreadState::mark_if_new(T* p, bool into_new_survivor) {
   G1CardTable::CardValue* card = ct()->byte_for(p);
+  if (_single_card_table) {
+    if (!ct()->mark_for_next_gc(card, into_new_survivor)) {
+      return false;
+    }
+    _g1h->rem_set()->record_region_for_card_cleanup(_g1h->addr_to_region(p));
+    return true;
+  }
   G1CardTable::CardValue value = *card;
   if (value == G1CardTable::clean_card_val()) {
     *card = into_new_survivor ? G1CardTable::g1_to_cset_card : G1CardTable::g1_dirty_card;

@@ -49,6 +49,9 @@ class G1CardTable : public CardTable {
 
   G1CardTableChangedListener _listener;
 
+  inline CardValue evacuation_input(CardValue value) const;
+  inline CardValue evacuation_output(CardValue value) const;
+
 public:
   enum G1CardValues {
     // During evacuation we use the card table to consolidate the cards we need to
@@ -91,7 +94,15 @@ public:
     g1_dirty_card = dirty_card,
     g1_card_already_scanned = 0x1,
     g1_to_cset_card = 0x2,
-    g1_from_remset_card = 0x4
+    g1_from_remset_card = 0x4,
+
+    // During single-table evacuation, the low three bits encode the current scan state.
+    g1_scan_state_mask = 0x07,
+    g1_no_pending_scan = 0x03, // No scan is pending, but a remembered-set merge can request one.
+
+    // Flags recording which mark the card must carry after evacuation.
+    g1_dirty_after_gc = 0x08,
+    g1_to_survivor_after_gc = 0x10
   };
 
   static const size_t WordAllClean = SIZE_MAX;
@@ -126,6 +137,18 @@ public:
   // Change the given range of dirty cards to "which". All of these cards must be non-clean.
   // Returns the number of pending cards found.
   inline size_t change_dirty_cards_to(CardValue* start_card, CardValue* end_card, CardValue which);
+
+  // Card transitions during evacuation with a single backed table.
+  // Only the card byte is synchronized here. Phase boundaries order heap accesses.
+  inline bool needs_scan(const CardValue* card) const;
+  // The first output mark determines its kind, as in mark_if_new().
+  inline bool mark_for_next_gc(CardValue* card, bool into_survivor);
+  // Return whether to count this input as an ordinary pending dirty card.
+  inline bool consume_evacuation_card(CardValue* card, bool remember_scanned);
+  inline bool merge_from_remset(CardValue* card);
+  // Called after the evacuation workers finish, for a retained region.
+  inline CardValue card_value_after_evacuation(CardValue value) const;
+  inline void finish_evacuation(CardValue* cards, size_t length);
 
   inline uint region_idx_for(CardValue* p);
 

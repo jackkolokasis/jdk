@@ -148,7 +148,9 @@ void G1HeapRegion::clear_refinement_table() {
 
 void G1HeapRegion::clear_both_card_tables() {
   clear_card_table();
-  clear_refinement_table();
+  if (G1CollectedHeap::heap()->refinement_table_initialized()) {
+    clear_refinement_table();
+  }
 }
 
 void G1HeapRegion::set_free() {
@@ -608,9 +610,15 @@ class G1VerifyLiveAndRemSetClosure : public BasicOopIterateClosure {
       _cv_obj_ct = *ct->byte_for_const(this->_containing_obj);
       _cv_field_ct = *ct->byte_for_const(p);
 
-      ct = this->_g1h->refinement_table();
-      _cv_obj_rt = *ct->byte_for_const(this->_containing_obj);
-      _cv_field_rt = *ct->byte_for_const(p);
+      if (this->_g1h->refinement_table_initialized()) {
+        ct = this->_g1h->refinement_table();
+        _cv_obj_rt = *ct->byte_for_const(this->_containing_obj);
+        _cv_field_rt = *ct->byte_for_const(p);
+      } else {
+        // An uninitialized refinement table has no recorded cards.
+        _cv_obj_rt = G1CardTable::clean_card_val();
+        _cv_field_rt = G1CardTable::clean_card_val();
+      }
     }
 
     bool failed() const {

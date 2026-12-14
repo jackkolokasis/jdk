@@ -68,6 +68,12 @@ private:
 
   G1Policy* _g1p;
 
+  template<bool single_card_table>
+  void scan_heap_roots_impl(G1ParScanThreadState* pss,
+                            G1GCPhaseTimes::GCParPhases scan_phase,
+                            G1GCPhaseTimes::GCParPhases objcopy_phase,
+                            bool remember_already_scanned_cards);
+
   void assert_scan_top_is_null(uint hrm_index) NOT_DEBUG_RETURN;
 
 public:
@@ -87,7 +93,9 @@ public:
   // Merge cards from various sources (remembered sets, log buffers)
   // and calculate the cards that need to be scanned later (via scan_heap_roots()).
   // If initial_evacuation is set, this is called during the initial evacuation.
-  void merge_heap_roots(bool initial_evacuation);
+  void merge_heap_roots(bool initial_evacuation, bool single_card_table);
+
+  void record_region_for_card_cleanup(uint region_idx);
 
   void complete_evac_phase(bool has_more_than_one_evacuation_phase);
   // Prepare for and cleanup after scanning the heap roots. Must be called

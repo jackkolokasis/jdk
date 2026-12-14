@@ -577,10 +577,23 @@ void G1HeapVerifier::verify_bitmap_clear(bool from_tams, bool concurrent_cycle_a
 
 class G1VerifyCardTableCleanup: public G1HeapRegionClosure {
   G1HeapVerifier* _verifier;
+  const bool _single_card_table;
 public:
-  G1VerifyCardTableCleanup(G1HeapVerifier* verifier)
-    : _verifier(verifier) { }
+  G1VerifyCardTableCleanup(G1HeapVerifier* verifier, bool single_card_table)
+    : _verifier(verifier), _single_card_table(single_card_table) { }
   virtual bool do_heap_region(G1HeapRegion* r) {
+    if (_single_card_table) {
+      G1CardTable* ct = G1CollectedHeap::heap()->card_table();
+      G1CardTable::CardValue* cards = ct->byte_for(r->bottom());
+      size_t used_cards = r->is_survivor() ? 0 : align_up(r->used(), G1CardTable::card_size()) / G1CardTable::card_size();
+      for (size_t i = 0; i < G1HeapRegion::CardsPerRegion; ++i) {
+        G1CardTable::CardValue value = cards[i];
+        guarantee(value == G1CardTable::clean_card_val() ||
+                  (i < used_cards && (value == G1CardTable::g1_dirty_card || value == G1CardTable::g1_to_cset_card)),
+                  "unexpected post-evacuation card value %u in region %u at card %zu", (uint)value, r->hrm_index(), i);
+      }
+      return false;
+    }
     _verifier->verify_ct_clean_region(r);
     if (r->is_survivor()) {
       _verifier->verify_rt_clean_region(r);
@@ -591,9 +604,9 @@ public:
   }
 };
 
-void G1HeapVerifier::verify_card_table_cleanup() {
+void G1HeapVerifier::verify_card_table_cleanup(bool single_card_table) {
   if (VerifyAfterGC) {
-    G1VerifyCardTableCleanup cleanup_verifier(this);
+    G1VerifyCardTableCleanup cleanup_verifier(this, single_card_table);
     _g1h->heap_region_iterate(&cleanup_verifier);
   }
 }
@@ -646,6 +659,9 @@ void G1HeapVerifier::verify_ct_clean_region(G1HeapRegion* hr) {
 }
 
 void G1HeapVerifier::verify_rt_clean_region(G1HeapRegion* hr) {
+  if (!_g1h->refinement_table_initialized()) {
+    return;
+  }
   G1CardTable* ct = _g1h->refinement_table();
   MemRegion mr(hr->bottom(), hr->end());
   ct->verify_region(mr, G1CardTable::clean_card_val(), true);

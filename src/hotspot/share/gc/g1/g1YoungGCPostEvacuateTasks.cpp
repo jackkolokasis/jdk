@@ -863,10 +863,12 @@ class G1PostEvacuateCollectionSetCleanupTask2::ResizeTLABsAndSwapCardTableTask :
   static const uint ThreadsPerWorker = 250;
 
 public:
-  ResizeTLABsAndSwapCardTableTask()
+  ResizeTLABsAndSwapCardTableTask(bool single_card_table)
     : G1AbstractSubTask(G1GCPhaseTimes::ResizeThreadLABs), _claimer(ThreadsPerWorker)
   {
-    G1BarrierSet::g1_barrier_set()->swap_global_card_table();
+    if (!single_card_table) {
+      G1BarrierSet::g1_barrier_set()->swap_global_card_table();
+    }
   }
 
   void do_work(uint worker_id) override {
@@ -923,7 +925,7 @@ G1PostEvacuateCollectionSetCleanupTask2::G1PostEvacuateCollectionSetCleanupTask2
     add_parallel_task(new ProcessEvacuationFailedRegionsTask(evac_failure_regions));
   }
 
-  add_parallel_task(new ResizeTLABsAndSwapCardTableTask());
+  add_parallel_task(new ResizeTLABsAndSwapCardTableTask(per_thread_states->uses_single_card_table()));
   add_parallel_task(new FreeCollectionSetTask(evacuation_info,
                                               per_thread_states->surviving_young_words(),
                                               evac_failure_regions));

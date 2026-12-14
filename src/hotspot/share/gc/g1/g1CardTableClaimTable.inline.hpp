@@ -27,6 +27,7 @@
 
 #include "gc/g1/g1CardTableClaimTable.hpp"
 
+#include "gc/g1/g1CardTable.inline.hpp"
 #include "gc/g1/g1CollectedHeap.inline.hpp"
 #include "gc/g1/g1HeapRegion.inline.hpp"
 
@@ -122,6 +123,23 @@ G1CardTable::CardValue* G1ChunkScanner::find_first_non_dirty_card(CardValue* i_c
   }
 
   return _end_card;
+}
+
+// Evacuation workers can update output bits in this same table while scanning.
+template<typename Func>
+inline void G1ChunkScanner::on_pending_evacuation_cards(const G1CardTable* table, Func&& f) {
+  CardValue* cursor = _start_card;
+  while (cursor < _end_card) {
+    if (!table->needs_scan(cursor)) {
+      ++cursor;
+      continue;
+    }
+    CardValue* start = cursor++;
+    while (cursor < _end_card && table->needs_scan(cursor)) {
+      ++cursor;
+    }
+    f(start, cursor);
+  }
 }
 
 #endif // SHARE_GC_G1_G1CARDTABLECLAIMTABLE_INLINE_HPP

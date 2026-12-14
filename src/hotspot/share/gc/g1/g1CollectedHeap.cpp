@@ -2892,7 +2892,7 @@ void G1CollectedHeap::free_region(G1HeapRegion* hr, G1FreeRegionList* free_list)
   if (VerifyDuringGC) {
     // Card and refinement table must be clear for freed regions.
     card_table()->verify_region(MemRegion(hr->bottom(), hr->end()), G1CardTable::clean_card_val(), true);
-    refinement_table()->verify_region(MemRegion(hr->bottom(), hr->end()), G1CardTable::clean_card_val(), true);
+    _verifier->verify_rt_clean_region(hr);
   }
 }
 

@@ -28,6 +28,7 @@
 #include "gc/g1/g1CardTable.hpp"
 
 #include "gc/g1/g1HeapRegion.hpp"
+#include "runtime/atomicAccess.hpp"
 #include "utilities/population_count.hpp"
 
 inline uint G1CardTable::region_idx_for(CardValue* p) {
@@ -87,6 +88,87 @@ inline size_t G1CardTable::change_dirty_cards_to(CardValue* start_card, CardValu
     *i_card = which;
   }
   return result;
+}
+
+inline G1CardTable::CardValue G1CardTable::evacuation_input(CardValue value) const {
+  return value == clean_card_val() ? g1_no_pending_scan : value & g1_scan_state_mask;
+}
+
+inline G1CardTable::CardValue G1CardTable::evacuation_output(CardValue value) const {
+  return value == clean_card_val() ? 0 : value & (g1_dirty_after_gc | g1_to_survivor_after_gc);
+}
+
+inline bool G1CardTable::needs_scan(const CardValue* card) const {
+  return (AtomicAccess::load(card) & g1_card_already_scanned) == 0;
+}
+
+inline bool G1CardTable::mark_for_next_gc(CardValue* card, bool into_survivor) {
+  const CardValue mark = into_survivor ? g1_to_survivor_after_gc : g1_dirty_after_gc;
+  CardValue current = AtomicAccess::load(card);
+  while (evacuation_output(current) == 0) {
+    const CardValue marked = evacuation_input(current) | mark;
+    const CardValue observed = AtomicAccess::cmpxchg(card, current, marked, memory_order_relaxed);
+    if (observed == current) {
+      return true;
+    }
+    current = observed;
+  }
+  return false;
+}
+
+inline bool G1CardTable::consume_evacuation_card(CardValue* card, bool remember_scanned) {
+  CardValue current = AtomicAccess::load(card);
+
+  while (true) {
+    assert((current & g1_card_already_scanned) == 0, "must have pending input");
+    const CardValue output = evacuation_output(current);
+    CardValue next = clean_card_val();
+
+    if (remember_scanned) {
+      next = g1_card_already_scanned | output;
+    } else if (output != 0) {
+      next = g1_no_pending_scan | output;
+    }
+
+    const CardValue observed = AtomicAccess::cmpxchg(card, current, next, memory_order_relaxed);
+    if (observed == current) {
+      return evacuation_input(current) == g1_dirty_card;
+    }
+    current = observed;
+  }
+}
+
+inline bool G1CardTable::merge_from_remset(CardValue* card) {
+  CardValue current = AtomicAccess::load(card);
+
+  while (evacuation_input(current) == g1_no_pending_scan) {
+    const CardValue next = g1_from_remset_card | evacuation_output(current);
+    const CardValue observed = AtomicAccess::cmpxchg(card, current, next, memory_order_relaxed);
+    if (observed == current)
+      return true;
+
+    current = observed;
+  }
+  return false;
+}
+
+inline G1CardTable::CardValue G1CardTable::card_value_after_evacuation(CardValue value) const {
+  switch (evacuation_output(value)) {
+    case g1_dirty_after_gc:
+      return g1_dirty_card;
+    case g1_to_survivor_after_gc:
+      return g1_to_cset_card;
+    default:
+      return clean_card_val();
+  }
+}
+
+inline void G1CardTable::finish_evacuation(CardValue* cards, size_t length) {
+  for (size_t i = 0; i < length; ++i) {
+    if (cards[i] != clean_card_val()) {
+      cards[i] = card_value_after_evacuation(cards[i]);
+    }
+  }
 }
 
 #endif /* SHARE_GC_G1_G1CARDTABLE_INLINE_HPP */

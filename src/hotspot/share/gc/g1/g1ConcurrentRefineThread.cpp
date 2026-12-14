@@ -36,6 +36,8 @@
 #include "runtime/mutexLocker.hpp"
 #include "runtime/os.hpp"
 #include "runtime/thread.hpp"
+#include "runtime/vmOperation.hpp"
+#include "runtime/vmThread.hpp"
 #include "utilities/debug.hpp"
 #include "utilities/formatBuffer.hpp"
 #include "utilities/globalDefinitions.hpp"
@@ -138,7 +140,40 @@ bool G1ConcurrentRefineThread::wait_for_work() {
   return !should_terminate();
 }
 
+// Called by the refinement control thread while joined to the STS.
+static bool ensure_refinement_table(G1CollectedHeap* g1h) {
+  if (g1h->refinement_table_initialized()) {
+    return true;
+  }
+
+  class VM_G1InitializeRefinementTable : public VM_Operation {
+  public:
+    VMOp_Type type() const override { return VMOp_G1InitializeRefinementTable; }
+
+    void doit() override {
+      G1CollectedHeap::heap()->initialize_refinement_table();
+    }
+  } op;
+
+  uint gc_count = g1h->total_collections();
+  {
+    SuspendibleThreadSetLeaver sts_leave;
+    MutexLocker ml(Heap_lock);
+    // A collection may already have processed the cards that triggered refinement.
+    if (g1h->total_collections() != gc_count || g1h->is_shutting_down()) {
+      return false;
+    }
+    VMThread::execute(&op);
+  }
+  // A collection can also run after we release Heap_lock and before we rejoin the STS.
+  return g1h->total_collections() == gc_count;
+}
+
 void G1ConcurrentRefineThread::do_refinement() {
+  if (!ensure_refinement_table(G1CollectedHeap::heap())) {
+    return;
+  }
+
   G1ConcurrentRefineSweepState& state = _cr->sweep_state();
 
   // Swap card tables.

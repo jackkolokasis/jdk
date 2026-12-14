@@ -59,10 +59,12 @@ G1ParScanThreadState::G1ParScanThreadState(G1CollectedHeap* g1h,
                                            uint worker_id,
                                            uint num_workers,
                                            G1CollectionSet* collection_set,
-                                           G1EvacFailureRegions* evac_failure_regions)
+                                           G1EvacFailureRegions* evac_failure_regions,
+                                           bool single_card_table)
   : _g1h(g1h),
     _task_queue(g1h->task_queue(worker_id)),
-    _ct(g1h->refinement_table()),
+    _ct(single_card_table ? g1h->card_table() : g1h->refinement_table()),
+    _single_card_table(single_card_table),
     _closures(nullptr),
     _plab_allocator(nullptr),
     _age_table(false),
@@ -578,7 +580,8 @@ G1ParScanThreadState* G1ParScanThreadStateSet::state_for_worker(uint worker_id) 
                                worker_id,
                                _num_workers,
                                _collection_set,
-                               _evac_failure_regions);
+                               _evac_failure_regions,
+                               _single_card_table);
   }
   return _states[worker_id];
 }
@@ -718,13 +721,15 @@ PartialArrayTaskStats* G1ParScanThreadState::partial_array_task_stats() {
 G1ParScanThreadStateSet::G1ParScanThreadStateSet(G1CollectedHeap* g1h,
                                                  uint num_workers,
                                                  G1CollectionSet* collection_set,
-                                                 G1EvacFailureRegions* evac_failure_regions) :
+                                                 G1EvacFailureRegions* evac_failure_regions,
+                                                 bool single_card_table) :
     _g1h(g1h),
     _collection_set(collection_set),
     _states(NEW_C_HEAP_ARRAY(G1ParScanThreadState*, num_workers, mtGC)),
     _surviving_young_words_total(NEW_C_HEAP_ARRAY(size_t, collection_set->num_young_regions() + 1, mtGC)),
     _num_workers(num_workers),
     _flushed(false),
+    _single_card_table(single_card_table),
     _evac_failure_regions(evac_failure_regions)
 {
   for (uint i = 0; i < num_workers; ++i) {

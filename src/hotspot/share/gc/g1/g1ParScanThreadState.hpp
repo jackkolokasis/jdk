@@ -59,6 +59,7 @@ class G1ParScanThreadState : public CHeapObj<mtGC> {
   G1CollectedHeap* _g1h;
   G1ScannerTasksQueue* _task_queue;
   G1CardTable* _ct;
+  const bool _single_card_table;
   G1EvacuationRootClosures* _closures;
 
   G1PLABAllocator* _plab_allocator;
@@ -127,8 +128,11 @@ public:
                        uint worker_id,
                        uint num_workers,
                        G1CollectionSet* collection_set,
-                       G1EvacFailureRegions* evac_failure_regions);
+                       G1EvacFailureRegions* evac_failure_regions,
+                       bool single_card_table);
   virtual ~G1ParScanThreadState();
+
+  bool uses_single_card_table() const { return _single_card_table; }
 
   void set_ref_discoverer(ReferenceDiscoverer* rd) { _scanner.set_ref_discoverer(rd); }
 
@@ -273,14 +277,18 @@ class G1ParScanThreadStateSet : public StackObj {
   size_t* _surviving_young_words_total;
   uint _num_workers;
   bool _flushed;
+  const bool _single_card_table;
   G1EvacFailureRegions* _evac_failure_regions;
 
  public:
   G1ParScanThreadStateSet(G1CollectedHeap* g1h,
                           uint num_workers,
                           G1CollectionSet* collection_set,
-                          G1EvacFailureRegions* evac_failure_regions);
+                          G1EvacFailureRegions* evac_failure_regions,
+                          bool single_card_table);
   ~G1ParScanThreadStateSet();
+
+  bool uses_single_card_table() const { return _single_card_table; }
 
   void flush_stats();
   void destroy_worker_states();

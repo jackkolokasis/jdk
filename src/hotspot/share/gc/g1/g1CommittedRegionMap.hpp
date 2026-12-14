@@ -100,6 +100,8 @@ public:
   // Uncommit a range of PendingUncommit regions.
   void uncommit(uint start, uint end);
 
+  // Finds a range of committed regions, including regions waiting for uncommit.
+  G1HeapRegionRange next_committed_range(uint offset) const;
   // Finds the next range of active regions starting at offset.
   G1HeapRegionRange next_active_range(uint offset) const;
   // Finds the next range of PendingUncommit regions starting at offset.

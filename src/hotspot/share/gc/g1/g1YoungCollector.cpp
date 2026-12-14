@@ -777,7 +777,7 @@ void G1YoungCollector::evacuate_initial_collection_set(G1ParScanThreadStateSet* 
                                                       bool has_optional_evacuation_work) {
   G1GCPhaseTimes* p = phase_times();
 
-  rem_set()->merge_heap_roots(true /* initial_evacuation */);
+  rem_set()->merge_heap_roots(true /* initial_evacuation */, per_thread_states->uses_single_card_table());
 
   Tickspan task_time;
   const uint num_workers = workers()->active_workers();
@@ -862,7 +862,7 @@ void G1YoungCollector::evacuate_optional_collection_set(G1ParScanThreadStateSet*
       break;
     }
 
-    rem_set()->merge_heap_roots(false /* initial_evacuation */);
+    rem_set()->merge_heap_roots(false /* initial_evacuation */, per_thread_states->uses_single_card_table());
 
     evacuate_next_optional_regions(per_thread_states);
 
@@ -1149,7 +1149,8 @@ void G1YoungCollector::collect() {
     G1ParScanThreadStateSet per_thread_states(_g1h,
                                               workers()->active_workers(),
                                               collection_set(),
-                                              &_evac_failure_regions);
+                                              &_evac_failure_regions,
+                                              !_g1h->refinement_table_initialized());
 
     bool may_do_optional_evacuation = collection_set()->num_optional_regions() != 0;
     // Actually do the work...

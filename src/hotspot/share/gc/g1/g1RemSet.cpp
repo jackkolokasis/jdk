@@ -91,16 +91,18 @@ class G1RemSetScanState : public CHeapObj<mtGC> {
   class G1IndexedRegionSet;
 
   G1CardTableClaimTable _card_claim_table;
+  bool _single_card_table;
   // The complete set of regions which card table needs to be cleared at the end
   // of GC because we scribbled over these card table entries.
   //
-  // Regions may be added for two reasons:
+  // Regions may be added for the following reasons:
   // - they were part of the collection set: they may contain regular card marks
   // that we never scan so we must always clear their card table.
   // - or in case g1 does an optional evacuation pass, g1 marks the cards in there
   // as g1_scanned_card_val. If G1 only did an initial evacuation pass, the
   // scanning already cleared these cards. In that case they are not in this set
   // at the end of the collection.
+  // - with one table, an evacuation worker recorded an output mark in the region.
   G1IndexedRegionSet* _all_dirty_regions;
   // The set of regions which card table needs to be scanned for new dirty cards
   // in the current evacuation pass.
@@ -209,7 +211,7 @@ class G1ClearCardTableTask : public G1AbstractSubTask {
     virtual ~G1ClearCardTableTask() {
       _scan_state->cleanup();
       if (VerifyDuringGC) {
-        G1CollectedHeap::heap()->verifier()->verify_card_table_cleanup();
+        G1CollectedHeap::heap()->verifier()->verify_card_table_cleanup(_scan_state->uses_single_card_table());
       }
     }
 
@@ -223,6 +225,11 @@ class G1ClearCardTableTask : public G1AbstractSubTask {
 
         for (uint i = next; i < max; i++) {
           G1HeapRegion* r = _g1h->region_at(_regions->at(i));
+          if (_scan_state->uses_single_card_table()) {
+            G1CardTable* ct = _g1h->card_table();
+            ct->finish_evacuation(ct->byte_for(r->bottom()), G1HeapRegion::CardsPerRegion);
+            continue;
+          }
           // The card table contains "dirty" card marks. Clear unconditionally.
           //
           // Humongous reclaim candidates are not in the dirty set. This is fine because
@@ -241,6 +248,7 @@ class G1ClearCardTableTask : public G1AbstractSubTask {
 public:
   G1RemSetScanState() :
     _card_claim_table(G1CollectedHeap::get_chunks_per_region_for_scan()),
+    _single_card_table(false),
     _all_dirty_regions(nullptr),
     _next_dirty_regions(nullptr),
     _scan_top(nullptr) { }
@@ -269,7 +277,10 @@ public:
     _next_dirty_regions = new G1IndexedRegionSet(max_num_regions);
   }
 
-  void prepare_for_merge_heap_roots() {
+  bool uses_single_card_table() const { return _single_card_table; }
+
+  void prepare_for_merge_heap_roots(bool single_card_table) {
+    _single_card_table = single_card_table;
     // We populate the next dirty regions at the start of GC with all old/humongous
     // regions.
     //assert(_next_dirty_regions->size() == 0, "next dirty regions must be empty");
@@ -350,13 +361,7 @@ public:
     _next_dirty_regions->add_region(region);
   }
 
-  void add_all_dirty_region(uint region) {
-#ifdef ASSERT
-    G1HeapRegion* hr = G1CollectedHeap::heap()->region_at(region);
-    assert(hr->in_collection_set(),
-           "Only add collection set regions to all dirty regions directly but %u is %s",
-           hr->hrm_index(), hr->get_short_type_str());
-#endif
+  void record_region_for_card_cleanup(uint region) {
     _all_dirty_regions->add_region(region);
   }
 
@@ -393,6 +398,7 @@ void G1RemSet::initialize(uint max_num_regions) {
 }
 
 // Scans a heap region for dirty cards.
+template<bool single_card_table>
 class G1ScanHRForRegionClosure : public G1HeapRegionClosure {
   using CardValue = CardTable::CardValue;
 
@@ -431,7 +437,14 @@ class G1ScanHRForRegionClosure : public G1HeapRegionClosure {
   }
 
   void do_claimed_block(uint const region_idx, CardValue* const dirty_l, CardValue* const dirty_r, size_t& pending_cards) {
-    pending_cards += _ct->change_dirty_cards_to(dirty_l, dirty_r, _scanned_card_value);
+    if (single_card_table) {
+      const bool remember_scanned = _scanned_card_value == G1CardTable::g1_scanned_card_val();
+      for (CardValue* card = dirty_l; card < dirty_r; ++card) {
+        pending_cards += _ct->consume_evacuation_card(card, remember_scanned);
+      }
+    } else {
+      pending_cards += _ct->change_dirty_cards_to(dirty_l, dirty_r, _scanned_card_value);
+    }
     size_t num_cards = pointer_delta(dirty_r, dirty_l, sizeof(CardValue));
     _blocks_scanned++;
 
@@ -480,9 +493,14 @@ class G1ScanHRForRegionClosure : public G1HeapRegionClosure {
       CardValue* const end_card = start_card + claim.size();
 
       G1ChunkScanner chunk_scanner{start_card, end_card};
-      chunk_scanner.on_dirty_cards([&] (CardValue* dirty_l, CardValue* dirty_r) {
-                                     do_claimed_block(region_idx, dirty_l, dirty_r, pending_cards);
-                                   });
+      auto scan_block = [&](CardValue* start, CardValue* end) {
+        do_claimed_block(region_idx, start, end, pending_cards);
+      };
+      if constexpr (single_card_table) {
+        chunk_scanner.on_pending_evacuation_cards(_ct, scan_block);
+      } else {
+        chunk_scanner.on_dirty_cards(scan_block);
+      }
     }
     _cards_pending += pending_cards;
   }
@@ -536,10 +554,22 @@ void G1RemSet::scan_heap_roots(G1ParScanThreadState* pss,
                                G1GCPhaseTimes::GCParPhases scan_phase,
                                G1GCPhaseTimes::GCParPhases objcopy_phase,
                                bool remember_already_scanned_cards) {
+  if (pss->uses_single_card_table()) {
+    scan_heap_roots_impl<true>(pss, scan_phase, objcopy_phase, remember_already_scanned_cards);
+  } else {
+    scan_heap_roots_impl<false>(pss, scan_phase, objcopy_phase, remember_already_scanned_cards);
+  }
+}
+
+template<bool single_card_table>
+void G1RemSet::scan_heap_roots_impl(G1ParScanThreadState* pss,
+                                    G1GCPhaseTimes::GCParPhases scan_phase,
+                                    G1GCPhaseTimes::GCParPhases objcopy_phase,
+                                    bool remember_already_scanned_cards) {
   uint worker_id = pss->worker_id();
 
   EventGCPhaseParallel event;
-  G1ScanHRForRegionClosure cl(_scan_state, pss, remember_already_scanned_cards);
+  G1ScanHRForRegionClosure<single_card_table> cl(_scan_state, pss, remember_already_scanned_cards);
   _scan_state->iterate_dirty_regions_from(&cl, worker_id);
 
   event.commit(GCId::current(), worker_id, G1GCPhaseTimes::phase_name(scan_phase));
@@ -930,7 +960,9 @@ class G1MergeHeapRootsTask : public WorkerTask {
     }
 
     void mark_card(G1CardTable::CardValue* value) {
-      if (_ct->mark_clean_as_from_remset(value)) {
+      bool changed = _scan_state->uses_single_card_table() ? _ct->merge_from_remset(value)
+                                                          : _ct->mark_clean_as_from_remset(value);
+      if (changed) {
         _stats.inc_merged_cards();
       }
       _stats.inc_total_cards();
@@ -963,7 +995,16 @@ class G1MergeHeapRootsTask : public WorkerTask {
     }
 
     void do_card_range(uint const start_card_idx, uint const length) {
-      size_t cards_changed = _ct->mark_clean_range_as_from_remset(_region_base_idx + start_card_idx, length);
+      size_t start = _region_base_idx + start_card_idx;
+      size_t cards_changed = 0;
+      if (_scan_state->uses_single_card_table()) {
+        G1CardTable::CardValue* cards = _ct->byte_for_index(start);
+        for (uint i = 0; i < length; ++i) {
+          cards_changed += _ct->merge_from_remset(cards + i);
+        }
+      } else {
+        cards_changed = _ct->mark_clean_range_as_from_remset(start, length);
+      }
       _stats.inc_merged_cards(cards_changed);
       _stats.inc_total_cards(length);
     }
@@ -1031,7 +1072,11 @@ class G1MergeHeapRootsTask : public WorkerTask {
       // We do not need to do this extra work for initial evacuation because we
       // make sure the refinement table is clean for all regions either in
       // concurrent refinement or in the merge refinement table phase earlier.
-      if (!_initial_evacuation) {
+      if (_scan_state->uses_single_card_table()) {
+        // This newly selected region is no longer a source of heap roots.
+        // Start with clean cards for references from any objects that fail evacuation.
+        hr->clear_card_table();
+      } else if (!_initial_evacuation) {
         hr->clear_refinement_table();
       } else {
         assert_refinement_table_clear(hr);
@@ -1044,7 +1089,7 @@ class G1MergeHeapRootsTask : public WorkerTask {
         assert_bitmap_clear(hr, _g1h->concurrent_mark()->mark_bitmap());
       }
       _g1h->concurrent_mark()->reset_region_marking_state(hr);
-      _scan_state->add_all_dirty_region(hr->hrm_index());
+      _scan_state->record_region_for_card_cleanup(hr->hrm_index());
       return false;
     }
   };
@@ -1162,7 +1207,7 @@ static void merge_refinement_table() {
   workers->run_task(&cl);
 }
 
-void G1RemSet::merge_heap_roots(bool initial_evacuation) {
+void G1RemSet::merge_heap_roots(bool initial_evacuation, bool single_card_table) {
   G1CollectedHeap* g1h = G1CollectedHeap::heap();
   G1GCPhaseTimes* pt = g1h->phase_times();
 
@@ -1170,7 +1215,7 @@ void G1RemSet::merge_heap_roots(bool initial_evacuation) {
   {
     Ticks start = Ticks::now();
 
-    _scan_state->prepare_for_merge_heap_roots();
+    _scan_state->prepare_for_merge_heap_roots(single_card_table);
 
     Tickspan total = Ticks::now() - start;
     if (initial_evacuation) {
@@ -1182,7 +1227,8 @@ void G1RemSet::merge_heap_roots(bool initial_evacuation) {
 
   // 2. (Optionally) Merge the refinement table into the card table (if needed).
   G1ConcurrentRefineSweepState& state = g1h->concurrent_refine()->sweep_state();
-  if (initial_evacuation && state.is_in_progress()) {
+  assert(!single_card_table || !state.is_in_progress(), "refinement requires two card tables");
+  if (!single_card_table && initial_evacuation && state.is_in_progress()) {
     Ticks start = Ticks::now();
 
     merge_refinement_table();
@@ -1213,13 +1259,17 @@ void G1RemSet::merge_heap_roots(bool initial_evacuation) {
     pt->record_or_add_optional_merge_heap_roots_time((Ticks::now() - start).seconds() * 1000.0);
   }
 
-  if (VerifyDuringGC && initial_evacuation) {
+  if (VerifyDuringGC && initial_evacuation && !single_card_table) {
     g1h->verifier()->verify_card_tables_clean(false /* both_card_tables */);
   }
 }
 
 void G1RemSet::complete_evac_phase(bool has_more_than_one_evacuation_phase) {
   _scan_state->complete_evac_phase(has_more_than_one_evacuation_phase);
+}
+
+void G1RemSet::record_region_for_card_cleanup(uint region_idx) {
+  _scan_state->record_region_for_card_cleanup(region_idx);
 }
 
 void G1RemSet::exclude_region_from_scan(uint region_idx) {

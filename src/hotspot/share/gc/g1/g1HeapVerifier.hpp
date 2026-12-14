@@ -79,7 +79,7 @@ public:
   // Do sanity check on the contents of the in-cset fast test table.
   bool check_region_attr_table() PRODUCT_RETURN_( return true; );
 
-  void verify_card_table_cleanup();
+  void verify_card_table_cleanup(bool single_card_table);
   void verify_card_tables_clean(bool both_card_tables);
 
   void verify_ct_clean_region(G1HeapRegion* hr);

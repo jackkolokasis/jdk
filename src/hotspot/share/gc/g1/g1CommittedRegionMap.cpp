@@ -96,6 +96,22 @@ void G1CommittedRegionMap::uncommit(uint start, uint end) {
   clear_pending_uncommit_range(start, end);
 }
 
+G1HeapRegionRange G1CommittedRegionMap::next_committed_range(uint offset) const {
+  if (num_pending_uncommit_regions() == 0) {
+    return next_active_range(offset);
+  }
+
+  uint end = offset;
+  while (end < max_num_regions() && !is_active(end) && !is_pending_uncommit(end)) {
+    ++end;
+  }
+  uint start = end;
+  while (end < max_num_regions() && (is_active(end) || is_pending_uncommit(end))) {
+    ++end;
+  }
+  return G1HeapRegionRange(start, end);
+}
+
 G1HeapRegionRange G1CommittedRegionMap::next_active_range(uint offset) const {
   // Find first active index from offset.
   uint start = (uint) _active.find_first_set_bit(offset);

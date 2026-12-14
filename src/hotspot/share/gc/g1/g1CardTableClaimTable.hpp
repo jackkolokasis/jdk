@@ -116,6 +116,9 @@ public:
   G1ChunkScanner(CardValue* const start_card, CardValue* const end_card);
 
   template<typename Func>
+  inline void on_pending_evacuation_cards(const G1CardTable* table, Func&& f);
+
+  template<typename Func>
   void on_dirty_cards(Func&& f) {
     for (CardValue* cur_card = _start_card; cur_card < _end_card; /* empty */) {
       CardValue* dirty_l = find_first_dirty_card(cur_card);
