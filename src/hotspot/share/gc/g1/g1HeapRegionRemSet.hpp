@@ -136,7 +136,7 @@ public:
   // Routines for managing the code roots that point into the heap region
   // that owns this RSet.
   void add_code_root(nmethod* nm);
-  void bulk_remove_code_roots();
+  G1CodeRootSet* code_roots() { return &_code_roots; }
   void prepare_for_adding_code_roots(size_t num_code_roots);
 
   // Applies blk->do_nmethod() to each of the entries in _code_roots

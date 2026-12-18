@@ -69,10 +69,6 @@ void G1HeapRegionRemSet::add_code_root(nmethod* nm) {
   _code_roots.add(nm);
 }
 
-void G1HeapRegionRemSet::bulk_remove_code_roots() {
-  _code_roots.bulk_remove();
-}
-
 void G1HeapRegionRemSet::prepare_for_adding_code_roots(size_t num_code_roots) {
   _code_roots.prepare_for_adding_code_roots(num_code_roots);
 }

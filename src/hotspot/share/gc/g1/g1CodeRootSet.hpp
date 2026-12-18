@@ -26,15 +26,31 @@
 #define SHARE_GC_G1_G1CODEROOTSET_HPP
 
 #include "code/codeCache.hpp"
+#include "gc/shared/workerThread.hpp"
 #include "utilities/globalDefinitions.hpp"
 
 class G1CodeRootSetHashTable;
 class G1HeapRegion;
 class nmethod;
+template <typename E> class GrowableArrayView;
 
 // Implements storage for a set of code roots.
 // This class is thread safe.
 class G1CodeRootSet {
+  class BulkRemoveTask : public WorkerTask {
+    GrowableArrayView<G1CodeRootSet*>* _sets;
+    const uint _num_workers;
+    const size_t _row_size;
+    size_t* _removed;
+
+  public:
+    BulkRemoveTask(GrowableArrayView<G1CodeRootSet*>* sets, uint num_workers);
+    ~BulkRemoveTask();
+
+    void work(uint worker_id) override;
+    void finish();
+  };
+
   G1CodeRootSetHashTable* _table;
   DEBUG_ONLY(mutable bool _is_iterating;)
 
@@ -44,6 +60,9 @@ class G1CodeRootSet {
 
   void add(nmethod* method);
   void bulk_remove();
+  bool should_bulk_remove_in_parallel() const;
+  // All sets must be exclusively accessible during this safepoint.
+  static void bulk_remove_in_parallel(GrowableArrayView<G1CodeRootSet*>* sets, WorkerThreads* workers);
   // Notify the code root set that we are about to add the given
   // number of code roots. Only to be used during safepoint, not
   // in parallel to other modifications.

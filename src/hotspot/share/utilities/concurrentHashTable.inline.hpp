@@ -34,6 +34,7 @@
 #include "runtime/orderAccess.hpp"
 #include "runtime/prefetch.inline.hpp"
 #include "runtime/safepoint.hpp"
+#include "utilities/align.hpp"
 #include "utilities/globalCounter.inline.hpp"
 #include "utilities/growableArray.hpp"
 #include "utilities/numberSeq.hpp"
@@ -1201,6 +1202,50 @@ inline bool ConcurrentHashTable<CONFIG, MT>::
     }
   }
   return true;
+}
+
+template <typename CONFIG, MemTag MT>
+template <typename EVALUATE_FUNC>
+inline size_t ConcurrentHashTable<CONFIG, MT>::
+  bulk_delete_at_safepoint(uint worker_id, uint num_workers, EVALUATE_FUNC& eval)
+{
+  assert(SafepointSynchronize::is_at_safepoint(), "must be at a safepoint");
+  assert(num_workers > 0 && worker_id < num_workers, "invalid worker");
+  assert(_resize_lock_owner.load_relaxed() == nullptr, "resize must not be active");
+  assert(_new_table == nullptr || _new_table == POISON_PTR, "resize must not be active");
+  assert(_stats_rate == nullptr, "statistics must be disabled");
+
+  size_t removed = 0;
+  InternalTable* table = get_table();
+  Bucket* buckets = table->get_buckets();
+  size_t start = table->_size * worker_id / num_workers;
+  size_t end = table->_size * (worker_id + 1) / num_workers;
+  if (worker_id != 0) {
+    start = MIN2(table->_size, pointer_delta(align_up(buckets + start, DEFAULT_CACHE_LINE_SIZE), buckets, sizeof(Bucket)));
+  }
+  if (worker_id + 1 != num_workers) {
+    end = MIN2(table->_size, pointer_delta(align_up(buckets + end, DEFAULT_CACHE_LINE_SIZE), buckets, sizeof(Bucket)));
+  }
+  for (size_t index = start; index < end; ++index) {
+    Bucket* bucket = table->get_bucket(index);
+    assert(!bucket->is_locked() && !bucket->have_redirect(), "bucket must be available");
+    const Atomic<Node*>* previous = bucket->first_ptr();
+    Node* node = bucket->first();
+    while (node != nullptr) {
+      Node* next = node->next();
+      if (eval(node->value())) {
+        // The caller excludes all other access to this bucket. Neither the
+        // head nor a next pointer carries lock or redirect bits here.
+        const_cast<Atomic<Node*>*>(previous)->store_relaxed(next);
+        Node::destroy_node(_context, node);
+        ++removed;
+      } else {
+        previous = node->next_ptr();
+      }
+      node = next;
+    }
+  }
+  return removed;
 }
 
 template <typename CONFIG, MemTag MT>

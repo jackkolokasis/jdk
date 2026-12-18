@@ -114,6 +114,7 @@
 #include "utilities/autoRestore.hpp"
 #include "utilities/bitMap.inline.hpp"
 #include "utilities/globalDefinitions.hpp"
+#include "utilities/growableArray.hpp"
 #include "utilities/stack.inline.hpp"
 
 size_t G1CollectedHeap::_humongous_object_threshold_in_words = 0;
@@ -2792,31 +2793,59 @@ void G1CollectedHeap::unload_classes_and_code(const char* description, BoolObjec
 }
 
 class G1BulkUnregisterNMethodTask : public WorkerTask {
+  struct DeferredSets : public CHeapObj<mtGC> {
+    GrowableArrayCHeap<G1CodeRootSet*, mtGC> sets;
+  };
+
   G1HeapRegionClaimer _hrclaimer;
+  DeferredSets* _deferred;
 
   class UnregisterNMethodsHeapRegionClosure : public G1HeapRegionClosure {
-  public:
+    DeferredSets* _deferred;
 
-    bool do_heap_region(G1HeapRegion* hr) {
-      hr->rem_set()->bulk_remove_code_roots();
+  public:
+    explicit UnregisterNMethodsHeapRegionClosure(DeferredSets* deferred) : _deferred(deferred) {}
+
+    bool do_heap_region(G1HeapRegion* hr) override {
+      G1CodeRootSet* roots = hr->rem_set()->code_roots();
+      if (_deferred != nullptr && roots->should_bulk_remove_in_parallel()) {
+        _deferred->sets.append(roots);
+      } else {
+        roots->bulk_remove();
+      }
       return false;
     }
-  } _cl;
+  };
 
 public:
-  G1BulkUnregisterNMethodTask(uint num_workers)
-  : WorkerTask("G1 Remove Unlinked NMethods From Code Root Set Task"),
-    _hrclaimer(num_workers) { }
+  explicit G1BulkUnregisterNMethodTask(uint num_workers) :
+    WorkerTask("G1 Remove Unlinked NMethods From Code Root Set Task"),
+    _hrclaimer(num_workers),
+    _deferred(num_workers > 1 ? new DeferredSets[num_workers] : nullptr) {}
 
-  void work(uint worker_id) {
-    G1CollectedHeap::heap()->heap_region_par_iterate_from_worker_offset(&_cl, &_hrclaimer, worker_id);
+  ~G1BulkUnregisterNMethodTask() { delete[] _deferred; }
+
+  void work(uint worker_id) override {
+    UnregisterNMethodsHeapRegionClosure cl(_deferred == nullptr ? nullptr : &_deferred[worker_id]);
+    G1CollectedHeap::heap()->heap_region_par_iterate_from_worker_offset(&cl, &_hrclaimer, worker_id);
+  }
+
+  void process_deferred_sets(WorkerThreads* workers) {
+    if (_deferred == nullptr) {
+      return;
+    }
+    GrowableArrayCHeap<G1CodeRootSet*, mtGC> sets;
+    for (uint i = 0; i < workers->active_workers(); ++i) {
+      sets.appendAll(&_deferred[i].sets);
+    }
+    G1CodeRootSet::bulk_remove_in_parallel(&sets, workers);
   }
 };
 
 void G1CollectedHeap::bulk_unregister_nmethods() {
-  uint num_workers = workers()->active_workers();
-  G1BulkUnregisterNMethodTask t(num_workers);
-  workers()->run_task(&t);
+  G1BulkUnregisterNMethodTask task(workers()->active_workers());
+  workers()->run_task(&task);
+  task.process_deferred_sets(workers());
 }
 
 bool G1STWSubjectToDiscoveryClosure::do_object_b(oop obj) {

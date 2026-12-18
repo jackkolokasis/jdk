@@ -29,6 +29,7 @@
 #include "memory/allocation.hpp"
 #include "oops/oop.inline.hpp"
 #include "runtime/atomic.hpp"
+#include "utilities/align.hpp"
 #include "utilities/concurrentHashTable.inline.hpp"
 #include "utilities/concurrentHashTableTasks.inline.hpp"
 
@@ -178,13 +179,30 @@ public:
     }
   }
 
+  static bool is_unlinked(nmethod** value) {
+    return (*value)->is_unlinked();
+  }
+
+  bool should_bulk_remove_in_parallel() {
+    // Empty tables are common. Only distribute large bucket arrays.
+    constexpr size_t MinParallelBucketsLog2 = 13;
+    return !is_empty() && _table.get_size_log2(Thread::current()) >= MinParallelBucketsLog2;
+  }
+
+  size_t bulk_remove_part(uint worker_id, uint num_workers) {
+    return _table.bulk_delete_at_safepoint(worker_id, num_workers, is_unlinked);
+  }
+
+  void finish_bulk_remove(size_t removed) {
+    assert_at_safepoint();
+    if (removed != 0) {
+      shrink_to_match(_num_entries.sub_then_fetch(removed));
+    }
+  }
+
   // Removes dead/unlinked entries.
   void bulk_remove() {
-    auto delete_check = [&] (nmethod** value) {
-      return (*value)->is_unlinked();
-    };
-
-    clean(delete_check);
+    clean(is_unlinked);
   }
 
   // Calculate the log2 of the table size we want to change to.
@@ -277,6 +295,56 @@ G1CodeRootSet::~G1CodeRootSet() {
 void G1CodeRootSet::bulk_remove() {
   assert(!_is_iterating, "should not mutate while iterating the table");
   _table->bulk_remove();
+}
+
+bool G1CodeRootSet::should_bulk_remove_in_parallel() const {
+  return _table->should_bulk_remove_in_parallel();
+}
+
+G1CodeRootSet::BulkRemoveTask::BulkRemoveTask(GrowableArrayView<G1CodeRootSet*>* sets,
+                                           uint num_workers) :
+  WorkerTask("G1 Remove Unlinked NMethods From Large Code Root Sets"),
+  _sets(sets),
+  _num_workers(num_workers),
+  // Separate workers' used counter ranges even if the allocation itself
+  // begins partway through a cache line.
+  _row_size(align_up(size_t(sets->length()), size_t(DEFAULT_CACHE_LINE_SIZE / sizeof(size_t))) +
+            DEFAULT_CACHE_LINE_SIZE / sizeof(size_t)),
+  _removed(NEW_C_HEAP_ARRAY(size_t, _row_size * num_workers, mtGC)) {}
+
+G1CodeRootSet::BulkRemoveTask::~BulkRemoveTask() {
+  FREE_C_HEAP_ARRAY(_removed);
+}
+
+void G1CodeRootSet::BulkRemoveTask::work(uint worker_id) {
+  size_t* removed = _removed + worker_id * _row_size;
+  for (int i = 0; i < _sets->length(); ++i) {
+    G1CodeRootSet* roots = _sets->at(i);
+    assert(!roots->_is_iterating, "should not mutate while iterating the table");
+    removed[i] = roots->_table->bulk_remove_part(worker_id, _num_workers);
+  }
+}
+
+void G1CodeRootSet::BulkRemoveTask::finish() {
+  for (int i = 0; i < _sets->length(); ++i) {
+    size_t total = 0;
+    for (uint worker = 0; worker < _num_workers; ++worker) {
+      total += _removed[worker * _row_size + i];
+    }
+    _sets->at(i)->_table->finish_bulk_remove(total);
+  }
+}
+
+void G1CodeRootSet::bulk_remove_in_parallel(GrowableArrayView<G1CodeRootSet*>* sets,
+                                          WorkerThreads* workers) {
+  assert_at_safepoint();
+  if (sets->is_empty()) {
+    return;
+  }
+
+  BulkRemoveTask task(sets, workers->active_workers());
+  workers->run_task(&task);
+  task.finish();
 }
 
 void G1CodeRootSet::prepare_for_adding_code_roots(size_t num_new_code_roots) {

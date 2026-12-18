@@ -542,6 +542,14 @@ class ConcurrentHashTable : public CHeapObj<MT> {
   class BucketsOperation;
 
  public:
+  // Requires exclusive access to the table at a safepoint, with no resize in
+  // progress and statistics disabled. All participating workers must use
+  // the same num_workers.
+  // Each worker exclusively owns a contiguous bucket range. Internal range
+  // boundaries are aligned to cache lines.
+  template <typename EVALUATE_FUNC>
+  size_t bulk_delete_at_safepoint(uint worker_id, uint num_workers, EVALUATE_FUNC& eval);
+
   class BulkDeleteTask;
   class GrowTask;
   class StatisticsTask;
